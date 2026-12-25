@@ -1,18 +1,24 @@
-// Second Wave Sniper — Pump.fun 6H paper bot (Dec 24 alpha sprint).
-// It ignores the first chaotic prints of a new coin and buys the
-// second wave: a young curve (under ~20 minutes of slots) whose real
-// reserve has already reached 1.5 SOL, with at least six distinct
-// buyers, buy flow at 65% or better, and price up 15% to 4x from its
-// first trade — confirmed momentum, not a vertical already gone.
-// Stake is 0.05 SOL, clipped by the per-batch size cap. Exits let
-// the rare runner run: +120% take-profit, -45% stop, a trailing cut
-// once a +60% peak fades 30%, or a ~60-minute time stop, because
-// a pump that has not paid by then is somebody else's exit liquidity.
-// Deterministic: no clock, no randomness, state only from the feed.
+// Second Wave Sniper — Pump.fun 6H paper-trading bot.
+// Bounty: u-bryanphan-pump-fun-6h-paper-sprint-dec-24-476f775b
+//
+// The first prints of a new coin are noise, so this bot waits for
+// the second wave: a young curve (born within roughly the last
+// 20 minutes of slots) that already holds 1.5 SOL of real
+// reserve, has six or more distinct buyers, buy flow of at least
+// 57.5% of volume, and a price 15% to 4x above its first trade.
+// That is momentum with confirmation, not a vertical to chase.
+//
+// Stake is 0.05 SOL, clipped by the per-batch size cap, and a
+// coin is only ever entered once. Exits give the rare runner
+// room: take profit at +120%, stop at -45%, trail out when a
+// +60% peak fades by 30%, or leave after about an hour, because
+// a pump that has not paid by then is somebody else's exit.
+//
+// Everything is derived from the feed alone: no clock, no randomness.
 import { LAMPORTS_PER_SOL, runBot, type OrderInput } from './vendor/makefun-bot.ts';
 
-const STAKE = LAMPORTS_PER_SOL / 20n;          // 0.05 SOL
-const MIN_BUY = (LAMPORTS_PER_SOL * 3n) / 100n; // wait until cap allows 0.03
+const STAKE = LAMPORTS_PER_SOL / 20n;           // 0.05 SOL per entry
+const MIN_BUY = (LAMPORTS_PER_SOL * 3n) / 100n; // skip until cap allows 0.03
 const BUY_SLIPPAGE_BPS = 2_500;
 const SELL_SLIPPAGE_BPS = 5_000;
 
@@ -21,11 +27,19 @@ type Coin = {
   buys: number; sells: number; buyers: Set<string>;
   buySol: number; sellSol: number; trades: number; lastSlot: number;
 };
+
 const coins = new Map<string, Coin>();
 const enteredAt = new Map<string, number>();
 const peakRatio = new Map<string, number>();
 const exiting = new Set<string>();
 const traded = new Set<string>();
+
+function blankCoin(slot: number): Coin {
+  return {
+    born: slot, firstPrice: 0, lastPrice: 0, buys: 0, sells: 0,
+    buyers: new Set(), buySol: 0, sellSol: 0, trades: 0, lastSlot: slot,
+  };
+}
 
 function priceOf(virtualQuote: string, virtualToken: string): number {
   const token = Number(virtualToken);
@@ -34,22 +48,14 @@ function priceOf(virtualQuote: string, virtualToken: string): number {
 
 await runBot({
   onBatch(state, batch) {
-    // --- fold the batch into per-coin flow statistics -------------
+    // Fold this batch into the per-coin flow statistics.
     for (const e of batch.events) {
       if (e.event === 'CreateEvent') {
-        if (!coins.has(e.mint)) {
-          coins.set(e.mint, {
-            born: e.slot, firstPrice: 0, lastPrice: 0, buys: 0, sells: 0,
-            buyers: new Set(), buySol: 0, sellSol: 0, trades: 0, lastSlot: e.slot,
-          });
-        }
+        if (!coins.has(e.mint)) coins.set(e.mint, blankCoin(e.slot));
       } else if (e.event === 'TradeEvent') {
         let coin = coins.get(e.mint);
         if (!coin) {
-          coin = {
-            born: e.slot, firstPrice: 0, lastPrice: 0, buys: 0, sells: 0,
-            buyers: new Set(), buySol: 0, sellSol: 0, trades: 0, lastSlot: e.slot,
-          };
+          coin = blankCoin(e.slot);
           coins.set(e.mint, coin);
         }
         const price = priceOf(e.virtual_quote_reserves, e.virtual_token_reserves);
@@ -62,7 +68,7 @@ await runBot({
         else { coin.sells += 1; coin.sellSol += sol; }
       }
     }
-    // Prune stale, unheld coins so the map stays small over 6 hours.
+    // Occasionally drop stale coins we do not hold, to bound memory.
     if (batch.seq % 500 === 0) {
       for (const [mint, coin] of coins) {
         if (batch.slot - coin.lastSlot > 9_000 && !state.positions.has(mint)) {
@@ -74,7 +80,7 @@ await runBot({
     const orders: OrderInput[] = [];
     const capOrders = state.hello.caps.max_orders_per_batch;
 
-    // --- exits first: profit, stop, trailing fade, time stop ------
+    // Exits before entries: profit, stop, trailing fade, time.
     for (const [mint, holding] of state.positions) {
       if (exiting.has(mint) || orders.length >= capOrders) continue;
       const curve = state.curves.get(mint);
@@ -86,11 +92,12 @@ await runBot({
       const peak = Math.max(peakRatio.get(mint) ?? ratio, ratio);
       peakRatio.set(mint, peak);
       const heldSlots = batch.slot - (enteredAt.get(mint) ?? batch.slot);
-      const takeProfit = ratio >= 2.2;
-      const stopLoss = ratio <= 0.55;
-      const trailing = peak >= 1.6 && ratio <= peak * 0.7;
-      const timeStop = heldSlots > 9_000;
-      if (takeProfit || stopLoss || trailing || timeStop) {
+      const shouldExit =
+        ratio >= 2.2 ||                       // take profit, +120%
+        ratio <= 0.55 ||                      // stop loss, -45%
+        (peak >= 1.6 && ratio <= peak * 0.7) || // trailing fade
+        heldSlots > 9_000;                    // roughly an hour held
+      if (shouldExit) {
         orders.push({
           side: 'sell', mint, token_amount: holding.token_amount,
           max_slippage_bps: SELL_SLIPPAGE_BPS,
@@ -102,7 +109,7 @@ await runBot({
       if (!state.positions.has(mint)) { exiting.delete(mint); peakRatio.delete(mint); }
     }
 
-    // --- entries: the second wave, ranked by buy-flow share -------
+    // Entries: second-wave candidates ranked by buy-flow share.
     let slots = state.hello.caps.max_open_positions - state.committedPositionCount();
     let free = state.freeCashLamports();
     const tx = state.txFeeLamports();
